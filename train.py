@@ -1,111 +1,213 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torchvision.utils as vutils
-from torchvision import transforms
+import torch.optim as optim
+import os
+
 import config as cfg
 from models import G, D, VAE_Encoder
-from dataset import get_dataloader
-from utils import weights_init, batch_transform_inverse, reparameterize
+from dataset import get_dataloaders
+from utils import weights_init, calculate_accuracy, reparameterize
 from loss import PerceptualLoss
-import os
 
 
 def main():
-    # 数据加载
-    dataloader, num_classes = get_dataloader(cfg.DATA_PATH, cfg.BATCH_SIZE, cfg.WORKERS, cfg.IN_H, cfg.IN_W)
-    s_h16, s_w16 = cfg.IN_H // 16, cfg.IN_W // 16
+    # 确保日志目录存在
+    if not os.path.exists(cfg.log_PATH):
+        os.makedirs(cfg.log_PATH)
 
-    # 初始化
-    g_net = G(cfg.LATENT_SIZE, num_classes, cfg.GF_DIM, cfg.C_DIM, s_h16, s_w16).to(cfg.DEVICE)
-    d_net = D(cfg.C_DIM, cfg.DF_DIM, num_classes, s_h16, s_w16).to(cfg.DEVICE)
-    vae_enc = VAE_Encoder(cfg.IN_H * cfg.IN_W, 8000, cfg.LATENT_SIZE).to(cfg.DEVICE)
+    # 加载数据集
+    train_loader, val_loader, test_loader, dataset = get_dataloaders(
+        cfg.data_PATH, cfg.batch_size, cfg.workers, cfg.in_h, cfg.in_w
+    )
 
-    g_net.apply(weights_init);
-    d_net.apply(weights_init)
+    # 获取类别数
+    num_classes = len(dataset.classes)
+    print(f"类别数: {num_classes}")
+
+    # 初始化模型
+    G_net = G(cfg.latent_size, num_classes, cfg.gf_dim, cfg.c_dim, cfg.s_h16, cfg.s_w16).to(cfg.device)
+    D_net = D(cfg.c_dim, cfg.df_dim, num_classes, cfg.s_h16, cfg.s_w16).to(cfg.device)
+    vae_encoder = VAE_Encoder(cfg.input_dim, cfg.hidden_dim, cfg.latent_size).to(cfg.device)
+
+    # 权重初始化
+    print(G_net.apply(weights_init))
+    print(D_net.apply(weights_init))
 
     # 优化器
-    g_opt = torch.optim.Adam(g_net.parameters(), lr=cfg.LR, betas=cfg.BETAS)
-    d_opt = torch.optim.Adam(d_net.parameters(), lr=cfg.LR, betas=cfg.BETAS)
+    G_optimizer = optim.Adam(G_net.parameters(), lr=3e-4, betas=(0.5, 0.999))
+    D_optimizer = optim.Adam(D_net.parameters(), lr=3e-4, betas=(0.5, 0.999))
 
+    # 损失函数
     criterion_lsgan = nn.MSELoss()
     criterion_class = nn.CrossEntropyLoss()
-    p_loss_fn = PerceptualLoss(cfg.DEVICE)
+    perceptual_loss = PerceptualLoss(cfg.device)
 
-    # 固定噪声用于采样保存图片
-    fixed_noise = torch.randn(cfg.BATCH_SIZE, cfg.LATENT_SIZE, device=cfg.DEVICE)
-    fixed_labels_int = torch.arange(num_classes).repeat(cfg.BATCH_SIZE // num_classes + 1)[:cfg.BATCH_SIZE].to(
-        cfg.DEVICE)
-    fixed_onehot = F.one_hot(fixed_labels_int, num_classes=num_classes).float()
+    # 固定噪声用于可视化
+    fixed_noise = torch.randn(cfg.batch_size, cfg.latent_size, device=cfg.device)
+    fixed_class_labels = torch.zeros(cfg.batch_size, num_classes, device=cfg.device)
+    fixed_class_labels[:, 0] = 1  # 假设固定生成第0类
 
-    all_real_acc, all_fake_acc = [], []
-    transform_to_pil = transforms.ToPILImage()
+    # 最佳模型跟踪
+    best_val_acc = 0.0
+    best_epoch = 0
+    saved_epochs = set()
 
-    for epoch in range(cfg.EPOCHS):
-        epoch_acc_real, epoch_acc_fake = 0, 0
+    # 记录列表
+    all_D_acc_real_train = []
+    all_D_acc_real_val = []
 
-        for i, (data, labels) in enumerate(dataloader):
-            b_size = data.size(0)
-            data, labels = data.to(cfg.DEVICE), labels.to(cfg.DEVICE)
-            one_hot = F.one_hot(labels, num_classes=num_classes).float()
+    print("开始训练...")
 
-            # --- D 训练 ---
-            d_net.zero_grad()
-            src_real, cls_real = d_net(data)
-            errD_real = 0.5 * criterion_lsgan(src_real, torch.ones_like(src_real)) + criterion_class(cls_real, labels)
+    # 训练循环
+    for ep in range(cfg.epochs):
+        # ===========================
+        #      阶段 1: 训练 (Train)
+        # ===========================
+        D_net.train()
+        G_net.train()
+        vae_encoder.train()
 
-            # 统计真图识别精度
-            acc_real = (torch.argmax(cls_real, 1) == labels).float().mean()
-            epoch_acc_real += acc_real.item()
+        epoch_acc_real_sum = 0.0
+        epoch_acc_fake_sum = 0.0
+        num_batches = 0
 
-            mu, logvar = vae_enc(data.view(b_size, -1))
+        for i, (data, labels) in enumerate(train_loader):
+            num_batches += 1
+            b_size = data.shape[0]
+
+            data = data.to(cfg.device)
+            real_class_labels = labels.to(cfg.device)
+
+            # 转换为 One-Hot
+            real_one_hot = F.one_hot(real_class_labels, num_classes=num_classes).float().to(cfg.device)
+
+            # 标签定义 (LSGAN)
+            a = torch.ones(b_size, 1).to(cfg.device)
+            b = torch.zeros(b_size, 1).to(cfg.device)
+            c = torch.ones(b_size, 1).to(cfg.device)
+
+            # =======================
+            #   1. 判别器 D 训练
+            # =======================
+            D_net.zero_grad()
+
+            # 1.1 Real Data
+            D_real_source, D_real_class = D_net(data)
+            loss_D_real_source = 0.5 * criterion_lsgan(D_real_source, a)
+            loss_D_real_class = criterion_class(D_real_class, real_class_labels)
+
+            # 记录训练集分类精度
+            acc_D_real = calculate_accuracy(D_real_class, real_class_labels)
+            epoch_acc_real_sum += acc_D_real
+
+            loss_D_real = loss_D_real_source + loss_D_real_class
+            loss_D_real.backward()
+
+            # 1.2 Fake Data (通过 VAE-GAN 生成)
+            data_reshaped = data.view(data.size(0), -1)
+            mu, logvar = vae_encoder(data_reshaped)
             z = reparameterize(mu, logvar)
-            fake = g_net(z, one_hot)
-            src_fake, _ = d_net(fake.detach())
-            errD_fake = 0.5 * criterion_lsgan(src_fake, torch.zeros_like(src_fake))
 
-            (errD_real + errD_fake).backward();
-            d_opt.step()
+            fake_data = G_net(z, real_one_hot)
+            D_fake_source, D_fake_class = D_net(fake_data.detach())  # Detach G
 
-            # --- G 训练 ---
-            g_net.zero_grad()
-            src_fake_g, cls_fake_g = d_net(fake)
-            errG_src = 0.5 * criterion_lsgan(src_fake_g, torch.ones_like(src_fake_g))
-            errG_cls = criterion_class(cls_fake_g, labels)
-            errG_per = 0.01 * p_loss_fn(fake, data)
+            loss_D_fake_source = 0.5 * criterion_lsgan(D_fake_source, b)
+            loss_D_fake_source.backward()
 
-            # 统计假图分类精度
-            acc_fake = (torch.argmax(cls_fake_g, 1) == labels).float().mean()
-            epoch_acc_fake += acc_fake.item()
+            loss_D = loss_D_real_source + loss_D_real_class + loss_D_fake_source
+            D_optimizer.step()
 
-            (errG_src + errG_cls + errG_per).backward();
-            g_opt.step()
+            # =======================
+            #   2. 生成器 G 训练
+            # =======================
+            G_net.zero_grad()
 
-            # 每 50 步打印一次
-            if i % 50 == 0:
-                print(f"[{epoch}/{cfg.EPOCHS}][{i}/{len(dataloader)}] Acc_R: {acc_real:.2%} Acc_F: {acc_fake:.2%}")
+            # 重新生成 fake_data 用于更新 G (保留计算图)
+            fake_data = G_net(z, real_one_hot)
+            D_fake_source, D_fake_class = D_net(fake_data)
 
-            # --- 图片保存逻辑 ---
-            if (epoch % 5 == 0 and i == 50) or (epoch == 0 and i == 0):
-                with torch.no_grad():
-                    # 使用固定噪声生成测试图片
-                    samples = g_net(fixed_noise, fixed_onehot).detach().cpu()
-                    # 反归一化处理
-                    samples = batch_transform_inverse(samples)
-                    grid = vutils.make_grid(samples[:64], padding=2, normalize=False)
-                    save_path = os.path.join(cfg.LOG_PATH, f"epoch_{epoch}_sample.png")
-                    transform_to_pil(grid).save(save_path)
-                    print(f"Sample saved: {save_path}")
+            # 2.1 Source Loss (骗过 D)
+            loss_G_source = 0.5 * criterion_lsgan(D_fake_source, c)
 
-        all_real_acc.append(epoch_acc_real / len(dataloader))
-        all_fake_acc.append(epoch_acc_fake / len(dataloader))
+            # 2.2 Classification Loss (保持类别一致性)
+            loss_G_class = criterion_class(D_fake_class, real_class_labels)
 
-    # 保存最终模型及精度历史
+            acc_G_fake = calculate_accuracy(D_fake_class, real_class_labels)
+            epoch_acc_fake_sum += acc_G_fake
+
+            # 2.3 Perceptual Loss
+            p_loss = perceptual_loss(fake_data, data)
+
+            lambda_p = 0.01
+            lambda_c = 1.0
+            generator_loss = loss_G_source + lambda_c * loss_G_class + lambda_p * p_loss
+
+            generator_loss.backward()
+            G_optimizer.step()
+
+            # 打印部分 Batch 日志
+            if (i + 1) % 50 == 0:
+                print(f"Epoch [{ep}/{cfg.epochs}] Batch {i+1} | D Loss: {loss_D.item():.4f} | G Loss: {generator_loss.item():.4f}")
+
+        # 计算 Epoch 平均训练精度
+        avg_train_acc = epoch_acc_real_sum / num_batches
+        all_D_acc_real_train.append(avg_train_acc)
+
+        # ===========================
+        #      阶段 2: 验证 (Validation)
+        # ===========================
+        D_net.eval()
+
+        val_correct = 0
+        val_total = 0
+
+        with torch.no_grad():
+            for v_data, v_labels in val_loader:
+                v_data = v_data.to(cfg.device)
+                v_labels = v_labels.to(cfg.device)
+
+                _, v_class_logits = D_net(v_data)
+
+                preds = torch.argmax(v_class_logits, dim=1)
+                val_correct += (preds == v_labels).float().sum().item()
+                val_total += v_labels.size(0)
+
+        current_val_acc = val_correct / val_total
+        all_D_acc_real_val.append(current_val_acc)
+
+        # ===========================
+        #      阶段 3: 保存与日志
+        # ===========================
+        print(f"Epoch [{ep}/{cfg.epochs}] 完成 | 训练集精度: {avg_train_acc:.4f} | 验证集精度: {current_val_acc:.4f}")
+
+        # 保存最佳模型
+        if current_val_acc > best_val_acc:
+            best_val_acc = current_val_acc
+            best_epoch = ep
+            print(f"--> 发现最佳模型 (Acc: {best_val_acc:.4f})，正在保存...")
+            torch.save({
+                'epoch': ep,
+                'D_net_state_dict': D_net.state_dict(),
+                'G_net_state_dict': G_net.state_dict(),
+                'val_acc': best_val_acc
+            }, os.path.join(cfg.log_PATH, "best_model_modulation.pth"))
+
+        # 定期保存 (Checkpoint)
+        if ep in cfg.save_epochs:
+            torch.save(D_net.state_dict(), os.path.join(cfg.log_PATH, f'model_epoch_{ep}.pth'))
+
+    print(f"训练结束。最佳验证集精度: {best_val_acc:.4f} (Epoch {best_epoch})")
+
+    # 保存最终模型和精度历史
     torch.save({
-        'G_state': g_net.state_dict(),
-        'D_state': d_net.state_dict(),
-        'acc_history': {'real': all_real_acc, 'fake': all_fake_acc}
-    }, os.path.join(cfg.SAVE_DIR, "cvl-gan-final.pth"))
+        'D_net_state_dict': D_net.state_dict(),
+        'G_net_state_dict': G_net.state_dict(),
+        'accuracy_history': {
+            'real_acc': all_D_acc_real_train,
+            'val_acc': all_D_acc_real_val
+        }
+    }, os.path.join(cfg.log_PATH, f"final_model_{cfg.modelName}.pth"))
 
 
 if __name__ == "__main__":

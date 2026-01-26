@@ -1,47 +1,116 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from utils import tconv_bn_layer, fc_bn_layer, conv_bn_layer
+import math
 
+
+def conv_bn_layer(in_channels, out_channels, kernel_size, stride=1, padding=0):
+    return nn.Sequential(
+        nn.Conv2d(in_channels, out_channels, kernel_size, stride=stride, padding=padding),
+        nn.BatchNorm2d(out_channels, momentum=0.1, eps=1e-5),
+    )
+
+
+def tconv_bn_layer(in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0):
+    return nn.Sequential(
+        nn.ConvTranspose2d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, output_padding=output_padding),
+        nn.BatchNorm2d(out_channels, momentum=0.1, eps=1e-5),
+    )
+
+
+def tconv_layer(in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0):
+    return nn.ConvTranspose2d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, output_padding=output_padding)
+
+
+def conv_layer(in_channels, out_channels, kernel_size, stride=1, padding=0):
+    return nn.Conv2d(in_channels, out_channels, kernel_size, stride=stride, padding=padding)
+
+
+def fc_layer(in_features, out_features):
+    return nn.Linear(in_features, out_features)
+
+
+def fc_bn_layer(in_features, out_features):
+    return nn.Sequential(
+        nn.Linear(in_features, out_features),
+        nn.BatchNorm1d(out_features)
+    )
+
+
+# DCGAN Generator with Conditional Input
 class G(nn.Module):
     def __init__(self, latent_size, num_classes, gf_dim, c_dim, s_h16, s_w16):
         super(G, self).__init__()
+        self.input_dim = latent_size + num_classes
         self.gf_dim = gf_dim
-        self.s_h16, self.s_w16 = s_h16, s_w16
-        self.fc_bn = fc_bn_layer(latent_size + num_classes, s_h16 * s_w16 * gf_dim * 8)
-        self.ups1 = tconv_bn_layer(gf_dim * 8, gf_dim * 4, 4, 2, 1)
-        self.ups2 = tconv_bn_layer(gf_dim * 4, gf_dim * 2, 4, 2, 1)
-        self.ups3 = tconv_bn_layer(gf_dim * 2, gf_dim, 4, 2, 1)
-        self.ups4 = nn.ConvTranspose2d(gf_dim, c_dim, 4, 2, 1)
+        self.s_h16 = s_h16
+        self.s_w16 = s_w16
+
+        self.fc_bn_layer1 = fc_bn_layer(self.input_dim, s_h16 * s_w16 * gf_dim * 8)
+        self.up_sample_layer2 = tconv_bn_layer(gf_dim * 8, gf_dim * 4, 4, stride=2, padding=1)
+        self.up_sample_layer3 = tconv_bn_layer(gf_dim * 4, gf_dim * 2, 4, stride=2, padding=1)
+        self.up_sample_layer4 = tconv_bn_layer(gf_dim * 2, gf_dim, 4, stride=2, padding=1)
+        self.up_sample_layer5 = tconv_layer(gf_dim, c_dim, 4, stride=2, padding=1)
+        self.tanh = nn.Tanh()
 
     def forward(self, x, labels):
         x = torch.cat([x, labels], 1)
-        x = F.relu(self.fc_bn(x))
+        x = F.relu(self.fc_bn_layer1(x))
         x = x.view(-1, self.gf_dim * 8, self.s_h16, self.s_w16)
-        x = F.relu(self.ups1(x))
-        x = F.relu(self.ups2(x))
-        x = F.relu(self.ups3(x))
-        return torch.tanh(self.ups4(x))
+        x = F.relu(self.up_sample_layer2(x))
+        x = F.relu(self.up_sample_layer3(x))
+        x = F.relu(self.up_sample_layer4(x))
+        x = self.tanh(self.up_sample_layer5(x))
+        return x
 
+
+# Improved Discriminator with Decoupled Branches
 class D(nn.Module):
     def __init__(self, c_dim, df_dim, num_classes, s_h16, s_w16):
         super(D, self).__init__()
-        self.conv1 = nn.Conv2d(c_dim, df_dim, 4, 2, 1)
-        self.conv2 = conv_bn_layer(df_dim, df_dim * 2, 4, 2, 1)
-        self.conv3 = conv_bn_layer(df_dim * 2, df_dim * 4, 4, 2, 1)
-        self.conv4 = conv_bn_layer(df_dim * 4, df_dim * 8, 4, 2, 1)
-        flat_dim = df_dim * 8 * s_h16 * s_w16
-        self.fc_source = nn.Linear(flat_dim, 1)
-        self.fc_class = nn.Linear(flat_dim, num_classes)
+
+        # 共享特征提取器 (Shared Feature Extractor)
+        self.down_sample_layer1 = conv_layer(c_dim, df_dim, 4, stride=2, padding=1)
+        self.down_sample_layer2 = conv_bn_layer(df_dim, df_dim * 2, 4, stride=2, padding=1)
+        self.down_sample_layer3 = conv_bn_layer(df_dim * 2, df_dim * 4, 4, stride=2, padding=1)
+        self.down_sample_layer4 = conv_bn_layer(df_dim * 4, df_dim * 8, 4, stride=2, padding=1)
+
+        # 计算 Flatten 后的大小
+        self.flatten_dim = df_dim * 8 * s_h16 * s_w16
+
+        # 独立分支优化 (Decoupled Branches)
+        # [分支 A] Source Output (Real/Fake 判别)
+        self.disc_head = nn.Sequential(
+            nn.Linear(self.flatten_dim, 512),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Linear(512, 1)
+        )
+
+        # [分支 B] Classification Output (调制分类)
+        self.aux_head = nn.Sequential(
+            nn.Linear(self.flatten_dim, 512),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Dropout(0.5),  # Dropout 防止过拟合和波动
+            nn.Linear(512, num_classes)
+        )
 
     def forward(self, x):
-        x = F.leaky_relu(self.conv1(x), 0.2)
-        x = F.leaky_relu(self.conv2(x), 0.2)
-        x = F.leaky_relu(self.conv3(x), 0.2)
-        x = F.leaky_relu(self.conv4(x), 0.2)
-        x = x.flatten(1)
-        return self.fc_source(x), self.fc_class(x)
+        # 共享特征提取
+        x = F.leaky_relu(self.down_sample_layer1(x), 0.2)
+        x = F.leaky_relu(self.down_sample_layer2(x), 0.2)
+        x = F.leaky_relu(self.down_sample_layer3(x), 0.2)
+        x = F.leaky_relu(self.down_sample_layer4(x), 0.2)
 
+        x = x.flatten(1)
+
+        # 独立任务输出
+        source_output = self.disc_head(x)  # Real/Fake Logits
+        class_output = self.aux_head(x)    # Class Logits
+
+        return source_output, class_output
+
+
+# VAE Encoder 网络定义
 class VAE_Encoder(nn.Module):
     def __init__(self, input_dim, hidden_dim, latent_size):
         super(VAE_Encoder, self).__init__()
@@ -51,4 +120,6 @@ class VAE_Encoder(nn.Module):
 
     def forward(self, x):
         h = F.relu(self.fc1(x))
-        return self.fc2_mu(h), self.fc2_logvar(h)
+        mu = self.fc2_mu(h)
+        logvar = self.fc2_logvar(h)
+        return mu, logvar
