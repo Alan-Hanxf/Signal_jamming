@@ -18,13 +18,13 @@ def get_dataloaders(data_path, batch_size, workers, in_h, in_w):
     Returns:
         train_loader, val_loader, test_loader, dataset
     """
-    # 训练集数据增强（防止过拟合）
+    # 训练集数据增强（防止过拟合）- 减弱强度
     train_transform = transforms.Compose([
         transforms.Resize((in_h, in_w)),
         transforms.Grayscale(num_output_channels=1),
-        transforms.RandomHorizontalFlip(p=0.5),  # 随机水平翻转
-        transforms.RandomRotation(degrees=10),  # 随机旋转 ±10度
-        transforms.ColorJitter(brightness=0.2, contrast=0.2),  # 亮度和对比度抖动
+        transforms.RandomHorizontalFlip(p=0.3),  # 降低翻转概率（从 0.5 到 0.3）
+        transforms.RandomRotation(degrees=5),  # 减少旋转角度（从 ±10度 到 ±5度）
+        transforms.ColorJitter(brightness=0.1, contrast=0.1),  # 减弱抖动（从 0.2 到 0.1）
         transforms.ToTensor(),
         transforms.Normalize((0.5,), (0.5,)),
     ])

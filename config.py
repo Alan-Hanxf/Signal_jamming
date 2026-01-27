@@ -13,17 +13,17 @@ workers = 2
 epochs = 100
 
 # 优化器参数
-lr_g = 1e-4  # 降低生成器学习率（原来 3e-4）
-lr_d = 1e-4  # 降低判别器学习率（原来 3e-4）
+lr_g = 2e-4  # 提高学习率（在 1e-4 和 3e-4 之间找平衡）
+lr_d = 2e-4  # 提高学习率
 beta1 = 0.5
 beta2 = 0.999
-weight_decay = 1e-4  # 添加权重衰减（L2正则化）
+weight_decay = 5e-5  # 减少权重衰减（从 1e-4 降到 5e-5）
 
 # 梯度裁剪
 max_grad_norm = 1.0  # 防止梯度爆炸
 
 # 早停参数
-patience = 15  # 验证集精度连续15个epoch不提升则停止
+patience = 20  # 增加耐心（从 15 到 20）
 min_delta = 0.001  # 最小改进阈值
 
 # 网络架构参数
