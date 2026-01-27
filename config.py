@@ -3,7 +3,7 @@ import random
 import os
 
 # 路径设置
-data_PATH = "/root/autodl-tmp/-6dB/Imag"
+data_PATH = "/root/autodl-tmp/10dB/Imag"
 log_PATH = os.path.join(os.getcwd(), "./autodl-tmp/cvl-gan-tf-logs-10dB")
 modelName = "CVL-GAN-imag-10dB"
 
