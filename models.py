@@ -64,7 +64,7 @@ class G(nn.Module):
         return x
 
 
-# Improved Discriminator with Decoupled Branches
+# Improved Discriminator with Global Average Pooling
 class D(nn.Module):
     def __init__(self, c_dim, df_dim, num_classes, s_h16, s_w16):
         super(D, self).__init__()
@@ -75,27 +75,31 @@ class D(nn.Module):
         self.down_sample_layer3 = conv_bn_layer(df_dim * 2, df_dim * 4, 4, stride=2, padding=1)
         self.down_sample_layer4 = conv_bn_layer(df_dim * 4, df_dim * 8, 4, stride=2, padding=1)
 
-        # 计算 Flatten 后的大小
-        self.flatten_dim = df_dim * 8 * s_h16 * s_w16
+        # 使用全局平均池化代替 flatten
+        self.global_pool = nn.AdaptiveAvgPool2d(1)  # 输出 (batch, df_dim*8, 1, 1)
+        self.feature_dim = df_dim * 8  # 512 维，远小于之前的 131072
 
-        # 独立分支优化 (Decoupled Branches)
-        # [分支 A] Source Output (Real/Fake 判别)
+        # [分支 A] Source Output (Real/Fake 判别) - 简化版
         self.disc_head = nn.Sequential(
-            nn.Linear(self.flatten_dim, 512),
+            nn.Linear(self.feature_dim, 256),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Dropout(0.2),  # 降低 Dropout（从 0.3 到 0.2）
-            nn.Linear(512, 1)
+            nn.Dropout(0.2),
+            nn.Linear(256, 1)
         )
 
-        # [分支 B] Classification Output (调制分类)
+        # [分支 B] Classification Output (调制分类) - 增强版
         self.aux_head = nn.Sequential(
-            nn.Linear(self.flatten_dim, 512),
+            nn.Linear(self.feature_dim, 512),
+            nn.BatchNorm1d(512),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Dropout(0.3),  # 降低 Dropout（从 0.5 到 0.3）
-            nn.Linear(512, 256),  # 添加中间层
+            nn.Dropout(0.3),
+            nn.Linear(512, 256),
+            nn.BatchNorm1d(256),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Dropout(0.2),  # 降低 Dropout（从 0.3 到 0.2）
-            nn.Linear(256, num_classes)
+            nn.Dropout(0.2),
+            nn.Linear(256, 128),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Linear(128, num_classes)
         )
 
     def forward(self, x):
@@ -105,7 +109,9 @@ class D(nn.Module):
         x = F.leaky_relu(self.down_sample_layer3(x), 0.2)
         x = F.leaky_relu(self.down_sample_layer4(x), 0.2)
 
-        x = x.flatten(1)
+        # 全局平均池化
+        x = self.global_pool(x)  # (batch, 512, 1, 1)
+        x = x.flatten(1)  # (batch, 512)
 
         # 独立任务输出
         source_output = self.disc_head(x)  # Real/Fake Logits
