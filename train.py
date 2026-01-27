@@ -34,9 +34,14 @@ def main():
     print(G_net.apply(weights_init))
     print(D_net.apply(weights_init))
 
-    # 优化器
-    G_optimizer = optim.Adam(G_net.parameters(), lr=3e-4, betas=(0.5, 0.999))
-    D_optimizer = optim.Adam(D_net.parameters(), lr=3e-4, betas=(0.5, 0.999))
+    # 优化器（使用新的学习率和权重衰减）
+    G_optimizer = optim.Adam(G_net.parameters(), lr=cfg.lr_g, betas=(cfg.beta1, cfg.beta2), weight_decay=cfg.weight_decay)
+    D_optimizer = optim.Adam(D_net.parameters(), lr=cfg.lr_d, betas=(cfg.beta1, cfg.beta2), weight_decay=cfg.weight_decay)
+
+    # 学习率调度器
+    if cfg.use_scheduler:
+        G_scheduler = optim.lr_scheduler.StepLR(G_optimizer, step_size=cfg.scheduler_step_size, gamma=cfg.scheduler_gamma)
+        D_scheduler = optim.lr_scheduler.StepLR(D_optimizer, step_size=cfg.scheduler_step_size, gamma=cfg.scheduler_gamma)
 
     # 损失函数
     criterion_lsgan = nn.MSELoss()
@@ -52,6 +57,9 @@ def main():
     best_val_acc = 0.0
     best_epoch = 0
     saved_epochs = set()
+
+    # 早停机制
+    patience_counter = 0
 
     # 记录列表
     all_D_acc_real_train = []
@@ -115,6 +123,9 @@ def main():
             loss_D_fake_source = 0.5 * criterion_lsgan(D_fake_source, b)
             loss_D_fake_source.backward()
 
+            # 梯度裁剪（防止梯度爆炸）
+            torch.nn.utils.clip_grad_norm_(D_net.parameters(), cfg.max_grad_norm)
+
             loss_D = loss_D_real_source + loss_D_real_class + loss_D_fake_source
             D_optimizer.step()
 
@@ -139,11 +150,13 @@ def main():
             # 2.3 Perceptual Loss
             p_loss = perceptual_loss(fake_data, data)
 
-            lambda_p = 0.01
-            lambda_c = 1.0
-            generator_loss = loss_G_source + lambda_c * loss_G_class + lambda_p * p_loss
+            generator_loss = loss_G_source + cfg.lambda_c * loss_G_class + cfg.lambda_p * p_loss
 
             generator_loss.backward()
+
+            # 梯度裁剪（防止梯度爆炸）
+            torch.nn.utils.clip_grad_norm_(G_net.parameters(), cfg.max_grad_norm)
+
             G_optimizer.step()
 
             # 打印部分 Batch 日志
@@ -181,10 +194,11 @@ def main():
         # ===========================
         print(f"Epoch [{ep}/{cfg.epochs}] 完成 | 训练集精度: {avg_train_acc:.4f} | 验证集精度: {current_val_acc:.4f}")
 
-        # 保存最佳模型
-        if current_val_acc > best_val_acc:
+        # 保存最佳模型和早停机制
+        if current_val_acc > best_val_acc + cfg.min_delta:
             best_val_acc = current_val_acc
             best_epoch = ep
+            patience_counter = 0  # 重置早停计数器
             print(f"--> 发现最佳模型 (Acc: {best_val_acc:.4f})，正在保存...")
             torch.save({
                 'epoch': ep,
@@ -192,10 +206,26 @@ def main():
                 'G_net_state_dict': G_net.state_dict(),
                 'val_acc': best_val_acc
             }, os.path.join(cfg.log_PATH, "best_model_modulation.pth"))
+        else:
+            patience_counter += 1
+            print(f"验证集精度未提升 ({patience_counter}/{cfg.patience})")
+
+            # 早停检查
+            if patience_counter >= cfg.patience:
+                print(f"早停触发！验证集精度连续 {cfg.patience} 个 epoch 未提升")
+                print(f"最佳验证集精度: {best_val_acc:.4f} (Epoch {best_epoch})")
+                break
 
         # 定期保存 (Checkpoint)
         if ep in cfg.save_epochs:
             torch.save(D_net.state_dict(), os.path.join(cfg.log_PATH, f'model_epoch_{ep}.pth'))
+
+        # 学习率调度
+        if cfg.use_scheduler:
+            G_scheduler.step()
+            D_scheduler.step()
+            if (ep + 1) % cfg.scheduler_step_size == 0:
+                print(f"学习率已更新: G_lr={G_optimizer.param_groups[0]['lr']:.6f}, D_lr={D_optimizer.param_groups[0]['lr']:.6f}")
 
     print(f"训练结束。最佳验证集精度: {best_val_acc:.4f} (Epoch {best_epoch})")
 

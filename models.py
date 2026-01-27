@@ -83,6 +83,7 @@ class D(nn.Module):
         self.disc_head = nn.Sequential(
             nn.Linear(self.flatten_dim, 512),
             nn.LeakyReLU(0.2, inplace=True),
+            nn.Dropout(0.3),  # 添加 Dropout
             nn.Linear(512, 1)
         )
 
@@ -91,7 +92,10 @@ class D(nn.Module):
             nn.Linear(self.flatten_dim, 512),
             nn.LeakyReLU(0.2, inplace=True),
             nn.Dropout(0.5),  # Dropout 防止过拟合和波动
-            nn.Linear(512, num_classes)
+            nn.Linear(512, 256),  # 添加中间层
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Dropout(0.3),  # 再添加一层 Dropout
+            nn.Linear(256, num_classes)
         )
 
     def forward(self, x):

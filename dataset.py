@@ -18,16 +18,27 @@ def get_dataloaders(data_path, batch_size, workers, in_h, in_w):
     Returns:
         train_loader, val_loader, test_loader, dataset
     """
-    # 数据转换
-    transform = transforms.Compose([
+    # 训练集数据增强（防止过拟合）
+    train_transform = transforms.Compose([
         transforms.Resize((in_h, in_w)),
+        transforms.Grayscale(num_output_channels=1),
+        transforms.RandomHorizontalFlip(p=0.5),  # 随机水平翻转
+        transforms.RandomRotation(degrees=10),  # 随机旋转 ±10度
+        transforms.ColorJitter(brightness=0.2, contrast=0.2),  # 亮度和对比度抖动
         transforms.ToTensor(),
         transforms.Normalize((0.5,), (0.5,)),
-        transforms.Grayscale(num_output_channels=1),
     ])
 
-    # 创建完整数据集
-    full_dataset = dset.ImageFolder(root=data_path, transform=transform)
+    # 验证集和测试集不使用数据增强
+    val_test_transform = transforms.Compose([
+        transforms.Resize((in_h, in_w)),
+        transforms.Grayscale(num_output_channels=1),
+        transforms.ToTensor(),
+        transforms.Normalize((0.5,), (0.5,)),
+    ])
+
+    # 创建完整数据集（先用验证集的 transform）
+    full_dataset = dset.ImageFolder(root=data_path, transform=val_test_transform)
 
     # 计算拆分数量 (80% 训练, 10% 验证, 10% 测试)
     total_size = len(full_dataset)
@@ -39,6 +50,9 @@ def get_dataloaders(data_path, batch_size, workers, in_h, in_w):
     train_dataset, val_dataset, test_dataset = random_split(
         full_dataset, [train_size, val_size, test_size]
     )
+
+    # 为训练集单独设置数据增强
+    train_dataset.dataset = dset.ImageFolder(root=data_path, transform=train_transform)
 
     print(f"数据集拆分完成:")
     print(f"训练集: {len(train_dataset)} 张")
